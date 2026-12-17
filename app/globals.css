@@ -1,0 +1,130 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --background: #ffffff;
+  --foreground: #0f172a;
+  --sidebar-bg: #f8fafc;
+  --surface: #f4f4f5;
+  --border: #e4e4e7;
+}
+
+.dark {
+  --background: #0d0f12;
+  --foreground: #eceef2;
+  --sidebar-bg: #111318;
+  --surface: #1b1e24;
+  --border: #272b33;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+html,
+body {
+  height: 100%;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(120, 120, 130, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(120, 120, 130, 0.45);
+}
+
+/* Highlight.js minimal dual-theme token styling */
+.hljs {
+  color: #e4e4e7;
+  background: transparent;
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: #71717a;
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst {
+  color: #c084fc;
+}
+
+.hljs-string,
+.hljs-title,
+.hljs-section,
+.hljs-attribute,
+.hljs-literal,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-type {
+  color: #34d399;
+}
+
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link {
+  color: #fbbf24;
+}
+
+.hljs-function,
+.hljs-title.function_,
+.hljs-built_in,
+.hljs-params {
+  color: #60a5fa;
+}
+
+.hljs-variable,
+.hljs-attr,
+.hljs-property {
+  color: #93c5fd;
+}
+
+.hljs-deletion {
+  color: #f87171;
+}
+
+.hljs-addition {
+  color: #4ade80;
+}
+
+@keyframes pulse-cursor {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.2;
+  }
+}
+
+.streaming-cursor {
+  display: inline-block;
+  width: 0.45rem;
+  height: 1.05rem;
+  margin-left: 0.15rem;
+  vertical-align: text-bottom;
+  border-radius: 2px;
+  background-color: currentColor;
+  animation: pulse-cursor 0.9s ease-in-out infinite;
+}
