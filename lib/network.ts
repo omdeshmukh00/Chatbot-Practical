@@ -27,10 +27,10 @@ export function ensureFastNetworkDefaults(): void {
 }
 
 /**
- * Fast IPv4-forced HTTP/HTTPS JSON client using node:https / node:http directly,
+ * Fast IPv4-forced HTTP/HTTPS text client using node:https / node:http directly,
  * bypassing Next.js/undici Happy Eyeballs stalls on dual-stack hosts.
  */
-export async function fastFetchJson<T>(
+export async function fastFetchText(
   rawUrl: string,
   options: {
     method?: string;
@@ -39,13 +39,13 @@ export async function fastFetchJson<T>(
     timeoutMs?: number;
     signal?: AbortSignal;
   } = {}
-): Promise<T> {
+): Promise<string> {
   ensureFastNetworkDefaults();
   const parsed = new URL(rawUrl);
   const transport = parsed.protocol === 'http:' ? http : https;
-  const timeoutMs = options.timeoutMs ?? 3500;
+  const timeoutMs = options.timeoutMs ?? 4500;
 
-  return new Promise<T>((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     if (options.signal?.aborted) {
       reject(new Error('Aborted'));
       return;
@@ -58,8 +58,9 @@ export async function fastFetchJson<T>(
         family: 4,
         timeout: timeoutMs,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; NovaChat/1.0)',
-          Accept: 'application/json',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'application/json, application/xml, text/xml, text/plain, */*',
           ...(options.body
             ? { 'Content-Length': String(Buffer.byteLength(options.body, 'utf8')) }
             : {}),
@@ -77,11 +78,7 @@ export async function fastFetchJson<T>(
             reject(new Error(`HTTP ${status} from ${parsed.hostname}`));
             return;
           }
-          try {
-            resolve(JSON.parse(text) as T);
-          } catch {
-            reject(new Error(`Invalid JSON from ${parsed.hostname}`));
-          }
+          resolve(text);
         });
       }
     );
@@ -114,4 +111,22 @@ export async function fastFetchJson<T>(
     }
     req.end();
   });
+}
+
+export async function fastFetchJson<T>(
+  rawUrl: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  } = {}
+): Promise<T> {
+  const text = await fastFetchText(rawUrl, options);
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`Invalid JSON from ${new URL(rawUrl).hostname}`);
+  }
 }

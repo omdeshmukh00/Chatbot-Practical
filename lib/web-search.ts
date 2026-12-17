@@ -1,5 +1,5 @@
 import { CACHE_TTL_MS, sharedCache, type CacheCategory } from '@/lib/cache';
-import { fastFetchJson } from '@/lib/network';
+import { fastFetchJson, fastFetchText } from '@/lib/network';
 import { sanitizeHttpUrl, sanitizeWebSnippet } from '@/lib/validation';
 import type { SearchMetadata, SourceCitation, WebSearchMode } from '@/types/chat';
 
@@ -33,17 +33,26 @@ export interface SearchIntent {
 }
 
 const WEATHER_RE =
-  /\b(weather|forecast|temperature|rain|snow|humidity|wind speed|uv index|sunny|storm|celsius|fahrenheit)\b/i;
+  /\b(weather|wheather|forecast|temperature|rain|snow|humidity|wind speed|uv index|sunny|storm|celsius|fahrenheit)\b/i;
 const CRYPTO_RE =
   /\b(bitcoin|btc|ethereum|eth|solana|sol|dogecoin|doge|ripple|xrp|cardano|ada|crypto|cryptocurrency|altcoin|usdt|bnb|avax|matic|sui)\b/i;
 const STOCK_RE =
-  /\b(stock price|share price|stocks|nasdaq|nyse|s&p ?500|dow jones|ticker|market cap|nvda|aapl|msft|googl|amzn|tsla|meta|amd|spy|qqq)\b/i;
+  /\b(stock|stocks|share|shares|stock price|stock prize|share price|share prize|nasdaq|nyse|nse|bse|sensex|nifty|s&p ?500|dow jones|ticker|market cap|ipo|nvda|aapl|msft|googl|amzn|tsla|meta|amd|spy|qqq|jio|reliance)\b/i;
 const SPORTS_RE =
   /\b(score|scores|standings|match|game today|played today|nba|nfl|mlb|nhl|premier league|epl|champions league|ufc|f1|formula 1|world cup|ipl)\b/i;
 const TEMPORAL_RE =
-  /\b(latest|recent|recently|today|tonight|this week|this month|this year|right now|currently|current|live|breaking|news|headlines|update|updates|2025|2026|who won|winner|price of|how much is|release date|new version|ceo of)\b/i;
+  /\b(latest|recent|recently|today|tonight|this week|this month|this year|right now|currently|current|live|breaking|news|headlines|update|updates|2025|2026|who is|who's|prime minister|president|winner|who won|price of|prize of|how much is|release date|new version|ceo of)\b/i;
 const STATIC_CODE_OR_MEMORY_RE =
   /^(write|refactor|debug|fix|explain|convert|translate|summarize this|what is my name|remember my|who am i)\b/i;
+
+function isRealSecret(value?: string): boolean {
+  const trimmed = value?.trim() ?? '';
+  if (!trimmed) return false;
+  if (/^(your_|placeholder|changeme|replace_me|example|xxx)/i.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
 
 export function analyzeSearchIntent(
   query: string,
@@ -78,7 +87,6 @@ export function analyzeSearchIntent(
     };
   }
 
-  // Auto mode: prioritize speed for coding/static/memory questions unless temporal/domain triggers appear
   if (domains.length > 0) {
     return {
       shouldSearch: true,
@@ -107,7 +115,7 @@ export function analyzeSearchIntent(
 
 function extractLocationFromWeatherQuery(query: string): string {
   const inMatch = query.match(
-    /\b(?:in|for|at|around)\s+([a-zA-Z\u00C0-\u024F][a-zA-Z\u00C0-\u024F\s,.-]{1,45}?)(?=\s*(?:\?|$|\b(?:right now|today|now|tomorrow|this week|weather|forecast)\b))/i
+    /\b(?:in|for|at|around)\s+([a-zA-Z\u00C0-\u024F][a-zA-Z\u00C0-\u024F\s,.-]{1,45}?)(?=\s*(?:\?|$|\b(?:right now|today|now|tomorrow|this week|weather|wheather|forecast)\b))/i
   );
   if (inMatch?.[1]) {
     return inMatch[1].trim().replace(/[?.!,]+$/, '');
@@ -150,10 +158,20 @@ const STOCK_ALIAS_MAP: Record<string, string> = {
   netflix: 'NFLX',
   amd: 'AMD',
   intel: 'INTC',
+  reliance: 'RELIANCE.NS',
+  jio: 'JPL.NS',
+  'jio platform': 'JPL.NS',
+  'jio platforms': 'JPL.NS',
+  'jio financial': 'JIOFIN.NS',
+  tcs: 'TCS.NS',
+  infosys: 'INFY.NS',
+  hdfc: 'HDFCBANK.NS',
   's&p 500': '^GSPC',
   's&p500': '^GSPC',
   nasdaq: '^IXIC',
   'dow jones': '^DJI',
+  nifty: '^NSEI',
+  sensex: '^BSESN',
 };
 
 const WEATHER_CODE_LABELS: Record<number, string> = {
@@ -191,6 +209,134 @@ async function fetchJsonWithTimeout<T>(
   return fastFetchJson<T>(url, options);
 }
 
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'");
+}
+
+function detectGoogleNewsEdition(query: string): { hl: string; gl: string; ceid: string } {
+  if (/\b(india|indian|nse|bse|sensex|nifty|rupee|inr|jio|reliance|tata|mumbai|delhi|bengaluru|bangalore|modi)\b/i.test(query)) {
+    return { hl: 'en-IN', gl: 'IN', ceid: 'IN:en' };
+  }
+  return { hl: 'en-US', gl: 'US', ceid: 'US:en' };
+}
+
+function normalizeQueryForSearch(query: string): string {
+  return query.replace(/\bprize\b/gi, 'price').trim();
+}
+
+/**
+ * Default Google Search Provider:
+ * 1) Uses Google Custom Search JSON API when GOOGLE_CSE_ID is configured.
+ * 2) Otherwise uses official Google News Search RSS (zero extra API key required).
+ */
+export const googleSearchProvider: SearchProvider = {
+  id: 'google',
+  isConfigured: () => true,
+  async search(query, signal) {
+    const cleanQuery = normalizeQueryForSearch(query);
+    const cseId = process.env.GOOGLE_CSE_ID?.trim();
+    const apiKey =
+      (isRealSecret(process.env.GOOGLE_SEARCH_API_KEY)
+        ? process.env.GOOGLE_SEARCH_API_KEY?.trim()
+        : undefined) ??
+      (isRealSecret(process.env.WEB_SEARCH_API_KEY)
+        ? process.env.WEB_SEARCH_API_KEY?.trim()
+        : undefined) ??
+      (isRealSecret(process.env.GOOGLE_GENERATIVE_API)
+        ? process.env.GOOGLE_GENERATIVE_API?.trim()
+        : undefined);
+
+    if (cseId && apiKey) {
+      try {
+        const cseData = await fetchJsonWithTimeout<{
+          items?: Array<{ title?: string; link?: string; snippet?: string }>;
+        }>(
+          `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(
+            apiKey
+          )}&cx=${encodeURIComponent(cseId)}&q=${encodeURIComponent(cleanQuery)}&num=5`,
+          { signal, timeoutMs: 4500 }
+        );
+
+        const cseResults = normalizeSearchResults(
+          (cseData.items ?? []).map((item) => ({
+            title: item.title,
+            url: item.link,
+            snippet: item.snippet,
+          })),
+          'Google Search'
+        );
+
+        if (cseResults.length > 0) {
+          return {
+            provider: 'google',
+            category: 'search',
+            ttlMs: CACHE_TTL_MS.search,
+            results: cseResults,
+            contextSummary: cseResults.map((r) => `[${r.title}] ${r.snippet}`).join('\n'),
+          };
+        }
+      } catch {
+        // Fall through to Google News RSS if CSE fails or lacks quota
+      }
+    }
+
+    const { hl, gl, ceid } = detectGoogleNewsEdition(cleanQuery);
+    const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(
+      cleanQuery
+    )}&hl=${hl}&gl=${gl}&ceid=${encodeURIComponent(ceid)}`;
+
+    const xml = await fastFetchText(rssUrl, { signal, timeoutMs: 4500 });
+    const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 6);
+
+    const results: SearchResultItem[] = [];
+    for (const match of items) {
+      const block = match[1];
+      const rawTitle = decodeXmlEntities(block.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? '');
+      const rawLink = decodeXmlEntities(block.match(/<link>([\s\S]*?)<\/link>/)?.[1] ?? '').trim();
+      const rawDate = decodeXmlEntities(block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] ?? '').trim();
+      const rawSource = decodeXmlEntities(
+        block.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1] ?? 'Google News'
+      );
+      const rawDesc = decodeXmlEntities(
+        block.match(/<description>([\s\S]*?)<\/description>/)?.[1] ?? ''
+      );
+
+      const cleanUrl = sanitizeHttpUrl(rawLink);
+      if (!cleanUrl || !rawTitle) continue;
+
+      const cleanTitle = sanitizeWebSnippet(rawTitle, 140);
+      const cleanDesc = sanitizeWebSnippet(rawDesc, 320);
+      const snippet =
+        cleanDesc && cleanDesc.toLowerCase() !== cleanTitle.toLowerCase()
+          ? `${cleanTitle} (${rawSource}${rawDate ? `, ${rawDate}` : ''}) — ${cleanDesc}`
+          : `${cleanTitle} (${rawSource}${rawDate ? `, ${rawDate}` : ''})`;
+
+      results.push({
+        title: cleanTitle,
+        url: cleanUrl,
+        snippet,
+        provider: `Google (${rawSource})`,
+        publishedAt: rawDate || undefined,
+      });
+    }
+
+    return {
+      provider: 'google',
+      category: 'search',
+      ttlMs: CACHE_TTL_MS.search,
+      results,
+      contextSummary: results.map((r) => `[${r.title}] ${r.snippet}`).join('\n'),
+    };
+  },
+};
+
 /**
  * Specialized live Weather provider (Open-Meteo, no API key required).
  */
@@ -212,7 +358,7 @@ export const openMeteoWeatherProvider: SearchProvider = {
       `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
         location
       )}&count=1&language=en&format=json`,
-      { signal, timeoutMs: 4000 }
+      { signal, timeoutMs: 2200 }
     );
 
     const place = geo.results?.[0];
@@ -240,7 +386,7 @@ export const openMeteoWeatherProvider: SearchProvider = {
       };
     }>(
       `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,relative_humidity_2m,apparent_temperature,wind_speed_10m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1`,
-      { signal, timeoutMs: 4000 }
+      { signal, timeoutMs: 2200 }
     );
 
     const cur = forecast.current;
@@ -310,7 +456,7 @@ export const coinGeckoProvider: SearchProvider = {
       `https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(
         ids
       )}&vs_currencies=usd&include_24hr_change=true&include_last_updated_at=true`,
-      { signal, timeoutMs: 3000 }
+      { signal, timeoutMs: 2200 }
     );
 
     const results: SearchResultItem[] = [];
@@ -349,23 +495,65 @@ export const coinGeckoProvider: SearchProvider = {
 };
 
 /**
- * Specialized live Stocks/Indices provider (Yahoo Finance public chart endpoint).
+ * Specialized live Stocks/Indices provider (Yahoo Finance chart + symbol search).
  */
 export const yahooFinanceProvider: SearchProvider = {
   id: 'yahoo-finance',
   isConfigured: () => true,
   async search(query, signal) {
     const tickers = new Set<string>();
-    const upperMatches = query.match(/\b[A-Z]{2,5}\b/g) ?? [];
-    const ignoreWords = new Set(['USD', 'EUR', 'GBP', 'CEO', 'ETF', 'NYSE', 'IPO', 'WHAT', 'PRICE', 'STOCK', 'TODAY', 'LIVE', 'NOW', 'BTC', 'ETH', 'SOL', 'DOGE', 'XRP']);
+    const upperMatches = query.match(/\b[A-Z]{2,6}(?:\.[A-Z]{1,3})?\b/g) ?? [];
+    const ignoreWords = new Set([
+      'USD', 'INR', 'EUR', 'GBP', 'CEO', 'ETF', 'NYSE', 'NSE', 'BSE', 'IPO',
+      'WHAT', 'PRICE', 'PRIZE', 'STOCK', 'SHARE', 'TODAY', 'LIVE', 'NOW',
+      'BTC', 'ETH', 'SOL', 'DOGE', 'XRP', 'THE', 'AND', 'FOR',
+    ]);
     for (const sym of upperMatches) {
       if (!ignoreWords.has(sym)) tickers.add(sym);
     }
+
     const lower = query.toLowerCase();
     for (const [alias, ticker] of Object.entries(STOCK_ALIAS_MAP)) {
       if (lower.includes(alias)) tickers.add(ticker);
     }
-    if (tickers.size === 0) tickers.add('^GSPC');
+
+    // Dynamic symbol search if no known ticker matched
+    if (tickers.size === 0) {
+      const searchTerms = normalizeQueryForSearch(query)
+        .replace(STOCK_RE, '')
+        .replace(/\b(what is|whats|the|current|today|of|in|price|rate|value)\b/gi, '')
+        .trim();
+      if (searchTerms.length >= 2) {
+        try {
+          const symData = await fetchJsonWithTimeout<{
+            quotes?: Array<{ symbol?: string; quoteType?: string }>;
+          }>(
+            `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(
+              searchTerms
+            )}&quotesCount=3`,
+            { signal, timeoutMs: 1800 }
+          );
+          for (const q of symData.quotes ?? []) {
+            if (q.symbol) {
+              tickers.add(q.symbol);
+              break;
+            }
+          }
+        } catch {
+          // Ignore symbol lookup timeouts; Google News provider runs in parallel
+        }
+      }
+    }
+
+    if (tickers.size === 0) {
+      return {
+        provider: 'yahoo-finance',
+        category: 'realtime',
+        ttlMs: 15_000,
+        results: [],
+        contextSummary: '',
+      };
+    }
 
     const selected = Array.from(tickers).slice(0, 3);
     const results: SearchResultItem[] = [];
@@ -391,7 +579,7 @@ export const yahooFinanceProvider: SearchProvider = {
             `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
               symbol
             )}?interval=1d&range=1d`,
-            { signal, timeoutMs: 4000 }
+            { signal, timeoutMs: 2200 }
           );
           const meta = payload.chart?.result?.[0]?.meta;
           if (!meta || typeof meta.regularMarketPrice !== 'number') return;
@@ -419,7 +607,7 @@ export const yahooFinanceProvider: SearchProvider = {
             publishedAt: updated,
           });
         } catch {
-          // Ignore individual ticker failures
+          // Ignore individual ticker timeouts
         }
       })
     );
@@ -473,7 +661,7 @@ export const espnSportsProvider: SearchProvider = {
       }>;
     }>(`https://site.api.espn.com/apis/site/v2/sports/${sportPath}/scoreboard`, {
       signal,
-      timeoutMs: 2500,
+      timeoutMs: 3000,
     });
 
     const events = (data.events ?? []).slice(0, 5);
@@ -522,14 +710,14 @@ function normalizeSearchResults(
 }
 
 /**
- * Tavily Search API provider (when WEB_SEARCH_API_KEY is configured and WEB_SEARCH_PROVIDER=tavily).
+ * Tavily Search API provider (when WEB_SEARCH_PROVIDER=tavily with a real key).
  */
 export const tavilyProvider: SearchProvider = {
   id: 'tavily',
-  isConfigured: () => Boolean(process.env.WEB_SEARCH_API_KEY?.trim()),
+  isConfigured: () => isRealSecret(process.env.WEB_SEARCH_API_KEY),
   async search(query, signal) {
     const apiKey = process.env.WEB_SEARCH_API_KEY?.trim();
-    if (!apiKey) throw new Error('Tavily API key not configured');
+    if (!isRealSecret(apiKey)) throw new Error('Tavily API key not configured');
 
     const data = await fetchJsonWithTimeout<{
       results?: Array<{ title?: string; url?: string; content?: string; published_date?: string }>;
@@ -567,14 +755,14 @@ export const tavilyProvider: SearchProvider = {
 };
 
 /**
- * Serper.dev Google Search provider (when WEB_SEARCH_PROVIDER=serper).
+ * Serper.dev Google Search provider (when WEB_SEARCH_PROVIDER=serper with a real key).
  */
 export const serperProvider: SearchProvider = {
   id: 'serper',
-  isConfigured: () => Boolean(process.env.WEB_SEARCH_API_KEY?.trim()),
+  isConfigured: () => isRealSecret(process.env.WEB_SEARCH_API_KEY),
   async search(query, signal) {
     const apiKey = process.env.WEB_SEARCH_API_KEY?.trim();
-    if (!apiKey) throw new Error('Serper API key not configured');
+    if (!isRealSecret(apiKey)) throw new Error('Serper API key not configured');
 
     const data = await fetchJsonWithTimeout<{
       organic?: Array<{ title?: string; link?: string; snippet?: string; date?: string }>;
@@ -584,7 +772,7 @@ export const serperProvider: SearchProvider = {
       timeoutMs: 5000,
       headers: {
         'Content-Type': 'application/json',
-        'X-API-KEY': apiKey,
+        'X-API-KEY': apiKey!,
       },
       body: JSON.stringify({ q: query, num: 5 }),
     });
@@ -596,7 +784,7 @@ export const serperProvider: SearchProvider = {
         snippet: item.snippet,
         publishedAt: item.date,
       })),
-      'Serper'
+      'Serper (Google)'
     );
 
     return {
@@ -610,14 +798,14 @@ export const serperProvider: SearchProvider = {
 };
 
 /**
- * Brave Web Search API provider (when WEB_SEARCH_PROVIDER=brave).
+ * Brave Web Search API provider (when WEB_SEARCH_PROVIDER=brave with a real key).
  */
 export const braveProvider: SearchProvider = {
   id: 'brave',
-  isConfigured: () => Boolean(process.env.WEB_SEARCH_API_KEY?.trim()),
+  isConfigured: () => isRealSecret(process.env.WEB_SEARCH_API_KEY),
   async search(query, signal) {
     const apiKey = process.env.WEB_SEARCH_API_KEY?.trim();
-    if (!apiKey) throw new Error('Brave Search API key not configured');
+    if (!isRealSecret(apiKey)) throw new Error('Brave Search API key not configured');
 
     const data = await fetchJsonWithTimeout<{
       web?: { results?: Array<{ title?: string; url?: string; description?: string; age?: string }> };
@@ -626,7 +814,7 @@ export const braveProvider: SearchProvider = {
       {
         signal,
         timeoutMs: 5000,
-        headers: { 'X-Subscription-Token': apiKey },
+        headers: { 'X-Subscription-Token': apiKey! },
       }
     );
 
@@ -651,7 +839,7 @@ export const braveProvider: SearchProvider = {
 };
 
 /**
- * Public Wikipedia fallback provider (no key required) for encyclopedic & notable current topics.
+ * Public Wikipedia reference provider (no key required).
  */
 export const wikipediaProvider: SearchProvider = {
   id: 'wikipedia',
@@ -665,7 +853,7 @@ export const wikipediaProvider: SearchProvider = {
       `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
         query
       )}&format=json&srlimit=4&utf8=1`,
-      { signal, timeoutMs: 2800 }
+      { signal, timeoutMs: 3000 }
     );
 
     const results: SearchResultItem[] = (data.query?.search ?? []).map((item) => ({
@@ -687,18 +875,21 @@ export const wikipediaProvider: SearchProvider = {
 };
 
 export function getConfiguredGeneralProvider(): SearchProvider | null {
-  const providerName = (process.env.WEB_SEARCH_PROVIDER ?? '').trim().toLowerCase();
-  const hasKey = Boolean(process.env.WEB_SEARCH_API_KEY?.trim());
+  const providerName = (process.env.WEB_SEARCH_PROVIDER ?? 'google').trim().toLowerCase();
+  const hasRealKey = isRealSecret(process.env.WEB_SEARCH_API_KEY);
 
   if (providerName === 'none' || providerName === 'disabled') {
     return null;
   }
-  if (hasKey) {
+
+  if (hasRealKey) {
     if (providerName === 'serper') return serperProvider;
     if (providerName === 'brave') return braveProvider;
-    return tavilyProvider;
+    if (providerName === 'tavily') return tavilyProvider;
   }
-  return null;
+
+  // Google is the default search engine (uses Google CSE if configured, else Google News RSS)
+  return googleSearchProvider;
 }
 
 export function getSearchCapabilitySummary() {
@@ -706,7 +897,14 @@ export function getSearchCapabilitySummary() {
   return {
     generalProvider: configuredGeneral ? configuredGeneral.id : null,
     generalWebSearchConfigured: Boolean(configuredGeneral),
-    specializedProviders: ['open-meteo', 'coingecko', 'yahoo-finance', 'espn', 'wikipedia'],
+    specializedProviders: [
+      'google',
+      'open-meteo',
+      'coingecko',
+      'yahoo-finance',
+      'espn',
+      'wikipedia',
+    ],
   };
 }
 
@@ -739,7 +937,7 @@ export async function runSearchPipeline(params: {
     };
   }
 
-  const cacheKey = `websearch:${intent.domains.join('+')}:${intent.normalizedQuery.toLowerCase()}`;
+  const cacheKey = `websearch:v2:${intent.domains.join('+')}:${intent.normalizedQuery.toLowerCase()}`;
   const cached = sharedCache.get(cacheKey) as
     | { sources: SourceCitation[]; contextBlock: string; providersUsed: string[]; unavailableReason?: string }
     | undefined;
@@ -767,12 +965,12 @@ export async function runSearchPipeline(params: {
   if (intent.domains.includes('stocks')) providersToRun.push(yahooFinanceProvider);
   if (intent.domains.includes('sports')) providersToRun.push(espnSportsProvider);
 
+  // Always run the default Google search engine alongside specialized market/weather/sports
+  // providers so queries like newly listed stocks ("Jio Platforms") or weather advisories
+  // still have fast Google search results even if a specialized endpoint lacks the symbol.
   const generalProvider = getConfiguredGeneralProvider();
-  if (generalProvider && (intent.domains.includes('general') || providersToRun.length === 0)) {
+  if (generalProvider) {
     providersToRun.push(generalProvider);
-  } else if (intent.domains.includes('general') || providersToRun.length === 0) {
-    // Public fallback when no commercial general search key is configured
-    providersToRun.push(wikipediaProvider);
   }
 
   const settled = await Promise.allSettled(
@@ -781,7 +979,6 @@ export async function runSearchPipeline(params: {
 
   const sources: SourceCitation[] = [];
   const providersUsed: string[] = [];
-  const summaryLines: string[] = [];
   let minTtlMs = CACHE_TTL_MS.search;
   let cacheCategory: CacheCategory = 'search';
   let hadProviderError = false;
@@ -800,9 +997,6 @@ export async function runSearchPipeline(params: {
             publishedAt: item.publishedAt,
           });
         }
-        if (value.contextSummary) {
-          summaryLines.push(`[Source: ${value.provider}]\n${value.contextSummary}`);
-        }
         if (value.category === 'realtime') {
           cacheCategory = 'realtime';
           minTtlMs = Math.min(minTtlMs, value.ttlMs ?? CACHE_TTL_MS.realtime);
@@ -814,11 +1008,8 @@ export async function runSearchPipeline(params: {
   }
 
   let unavailableReason: string | undefined;
-  if (!generalProvider && intent.domains.includes('general')) {
-    unavailableReason =
-      sources.length > 0
-        ? 'General web search API key (WEB_SEARCH_API_KEY) is not configured; using public reference sources.'
-        : 'Live general web search is unavailable because WEB_SEARCH_API_KEY is not configured.';
+  if (!generalProvider && sources.length === 0) {
+    unavailableReason = 'Web search is disabled in server configuration.';
   } else if (sources.length === 0 && hadProviderError) {
     unavailableReason = 'External search provider timed out or returned no results.';
   }

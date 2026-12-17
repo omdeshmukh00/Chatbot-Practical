@@ -13,7 +13,7 @@ import {
   sanitizeWebSnippet,
   toSafeErrorMessage,
 } from '@/lib/validation';
-import { analyzeSearchIntent } from '@/lib/web-search';
+import { analyzeSearchIntent, getConfiguredGeneralProvider } from '@/lib/web-search';
 
 describe('LRUCache', () => {
   it('stores, retrieves, tracks hits/misses, and evicts LRU entries', () => {
@@ -148,6 +148,28 @@ describe('Automatic Web Search Intent Detection', () => {
       shouldSearch: true,
       domains: ['general'],
     });
+    expect(analyzeSearchIntent('who is prime minister of India', 'auto')).toMatchObject({
+      shouldSearch: true,
+      domains: ['general'],
+    });
+    expect(analyzeSearchIntent('stock prize of jio platform', 'auto')).toMatchObject({
+      shouldSearch: true,
+      domains: ['stocks'],
+    });
+    expect(analyzeSearchIntent('wheather in Mumbai', 'auto')).toMatchObject({
+      shouldSearch: true,
+      domains: ['weather'],
+    });
+  });
+
+  it('defaults general search provider to google and ignores placeholder keys', () => {
+    const prevProvider = process.env.WEB_SEARCH_PROVIDER;
+    const prevKey = process.env.WEB_SEARCH_API_KEY;
+    process.env.WEB_SEARCH_PROVIDER = 'tavily';
+    process.env.WEB_SEARCH_API_KEY = 'your_search_provider_key';
+    expect(getConfiguredGeneralProvider()?.id).toBe('google');
+    process.env.WEB_SEARCH_PROVIDER = prevProvider;
+    process.env.WEB_SEARCH_API_KEY = prevKey;
   });
 
   it('skips web search for static coding/reasoning/memory queries in auto mode', () => {
